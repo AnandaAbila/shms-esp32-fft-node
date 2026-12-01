@@ -1,3 +1,4 @@
+
 #include <stdio.h>
 #include <stdbool.h>
 #include <string.h>
@@ -10,50 +11,64 @@
 
 static const char *TAG = "SENSOR_JEMBATAN";
 
+/* ---------------- Pin ---------------- */
 #if CONFIG_IDF_TARGET_ESP32S3
   #define I2C_SDA_IO        8
   #define I2C_SCL_IO        9
 #else
-  #define I2C_SDA_IO        22   
+  #define I2C_SDA_IO        22
   #define I2C_SCL_IO        21
 #endif
 #define I2C_PORT            I2C_NUM_0
 #define I2C_FREQ_HZ         400000
 #define I2C_TIMEOUT         pdMS_TO_TICKS(50)
 
-#define MPU_ADDR            0x68   
+/* ---------------- Register MPU6500 ---------------- */
+#define MPU_ADDR            0x68
 #define REG_SMPLRT_DIV      0x19
-#define REG_ACCEL_CONFIG    0x1C   
-#define REG_ACCEL_CONFIG2   0x1D    
+#define REG_ACCEL_CONFIG    0x1C
+#define REG_ACCEL_CONFIG2   0x1D
 #define REG_ACCEL_XOUT_H    0x3B
 #define REG_PWR_MGMT_1      0x6B
 #define REG_WHO_AM_I        0x75
-#define ACCEL_LSB_PER_G     16384.0f   
 
-#define FS_HZ               100        
-#define SAMPLES             512        
-#define PRE_SAMPLES         64       
-#define ACCEL_AXIS          2          
-#define ACCEL_DLPF_CFG      3          
-#define TRIGGER_COUNTS      1600     
-#define HOLDOFF_SAMPLES     300        
-#define WARMUP_SAMPLES      200       
-#define BAND_MIN_HZ         0.5f
-#define BAND_MAX_HZ         40.0f
-#define TAPER_FRAC          0.2f       
+/* ---------------- Parameter (turunkan dari f_target, lihat tabel parameter Bab IV) ---------------- */
+#define FS_HZ               1000
+#define SAMPLES             4096        /* pangkat 2; df = fs/SAMPLES */
+#define PRE_SAMPLES         200         /* 0,2 s sebelum trigger */
+#define N_AXES              3
+#define ACCEL_RANGE_SEL     3         /* 0:+-2g 1:+-4g 2:+-8g 3:+-16g */
+#define ACCEL_LSB_PER_G     (16384.0f / (float)(1 << ACCEL_RANGE_SEL))
+#define ACCEL_DLPF_CFG      1           /* 184 Hz (datasheet 5.1); cek tabel lengkap di Register Map */
+#define TRIGGER_G           0.10f       /* ambang trigger relatif baseline, dalam g */
+#define TRIGGER_COUNTS      (TRIGGER_G * ACCEL_LSB_PER_G)
+#define HOLDOFF_SAMPLES     2000        /* 2 s tanpa trigger setelah event */
+#define WARMUP_SAMPLES      2000        /* 2 s baseline menetap setelah boot */
+#define BASE_ALPHA_WARM     0.05f
+#define BASE_ALPHA_RUN      0.002f      /* konstanta waktu sekitar 0,5 s pada 1 kHz */
+#define BAND_MIN_HZ         3.0f
+#define BAND_MAX_HZ         300.0f
+#define TAPER_FRAC          0.2f
 #define N_PEAKS             3
-#define FFT_SELFTEST        0        
+#define FFT_SELFTEST        0
+#define DUMP_RAW            0           /* 1: cetak data mentah untuk dibandingkan dengan Python */
 
-#if CONFIG_FREERTOS_HZ < 100
-  #error "CONFIG_FREERTOS_HZ minimal 100 untuk sampling 100 Hz"
+#if CONFIG_FREERTOS_HZ < FS_HZ
+  #error "Set configTICK_RATE_HZ >= FS_HZ (menuconfig -> FreeRTOS -> Kernel). Dengan tick 100 Hz periode 1 ms menjadi 0 tick."
 #endif
+_Static_assert((SAMPLES & (SAMPLES - 1)) == 0, "SAMPLES harus pangkat 2");
+_Static_assert(PRE_SAMPLES < SAMPLES, "PRE_SAMPLES terlalu besar");
+_Static_assert((1000 % FS_HZ) == 0, "FS_HZ harus membagi 1000");
 
 #define TRY(x) do { esp_err_t _e = (x); if (_e != ESP_OK) return _e; } while (0)
 
-static int16_t ring[SAMPLES];
+static const char *AXIS_NAME[N_AXES] = { "X", "Y", "Z" };
+
+static int16_t ring[N_AXES][SAMPLES];
 static float   vReal[SAMPLES], vImag[SAMPLES];
 static float   tw_cos[SAMPLES / 2], tw_sin[SAMPLES / 2];
 
+/* ---------------- I2C dan MPU6500 ---------------- */
 static esp_err_t i2c_init(void)
 {
     i2c_config_t conf = {
@@ -87,26 +102,33 @@ static esp_err_t mpu_init(void)
     if (id != 0x70) {
         ESP_LOGW(TAG, "ID tidak 0x70: cek modul/klon dan wiring, lanjut dengan risiko sendiri");
     }
-    TRY(mpu_write(REG_PWR_MGMT_1, 0x80));          
+    TRY(mpu_write(REG_PWR_MGMT_1, 0x80));            /* reset */
     vTaskDelay(pdMS_TO_TICKS(100));
-    TRY(mpu_write(REG_PWR_MGMT_1, 0x01));          
+    TRY(mpu_write(REG_PWR_MGMT_1, 0x01));            /* bangun, clock otomatis */
     vTaskDelay(pdMS_TO_TICKS(50));
-    TRY(mpu_write(REG_SMPLRT_DIV, 0x00));         
-    TRY(mpu_write(REG_ACCEL_CONFIG, 0x00));       
-    TRY(mpu_write(REG_ACCEL_CONFIG2, ACCEL_DLPF_CFG & 0x07));
+    TRY(mpu_write(REG_SMPLRT_DIV, 0x00));            /* keluaran internal 1 kHz (DLPF aktif) */
+    TRY(mpu_write(REG_ACCEL_CONFIG, (uint8_t)(ACCEL_RANGE_SEL << 3)));
+    TRY(mpu_write(REG_ACCEL_CONFIG2, (uint8_t)(ACCEL_DLPF_CFG & 0x07))); /* ACCEL_FCHOICE_B = 0 */
+
+    uint8_t c1 = 0, c2 = 0;                          /* baca balik untuk verifikasi */
+    TRY(mpu_read(REG_ACCEL_CONFIG, &c1, 1));
+    TRY(mpu_read(REG_ACCEL_CONFIG2, &c2, 1));
+    ESP_LOGI(TAG, "ACCEL_CONFIG=0x%02X (harus 0x%02X)  ACCEL_CONFIG2=0x%02X (harus 0x%02X)",
+             c1, (unsigned)(ACCEL_RANGE_SEL << 3), c2, (unsigned)(ACCEL_DLPF_CFG & 0x07));
     return ESP_OK;
 }
 
-static bool read_accel(int16_t *out)
+static bool read_accel(int16_t out[N_AXES])
 {
     uint8_t d[6];
     if (mpu_read(REG_ACCEL_XOUT_H, d, 6) != ESP_OK) return false;
-    int off = ACCEL_AXIS * 2;
-    *out = (int16_t)(((uint16_t)d[off] << 8) | d[off + 1]);
+    for (int a = 0; a < N_AXES; a++) {
+        out[a] = (int16_t)(((uint16_t)d[2 * a] << 8) | d[2 * a + 1]);
+    }
     return true;
 }
 
-
+/* ---------------- FFT radix-2 ---------------- */
 static void fft_init(void)
 {
     for (int k = 0; k < SAMPLES / 2; k++) {
@@ -119,7 +141,7 @@ static void fft_init(void)
 static void fft(float *re, float *im, int n)
 {
     int j = 0;
-    for (int i = 0; i < n - 1; i++) {             
+    for (int i = 0; i < n - 1; i++) {                /* bit-reversal */
         if (i < j) {
             float t = re[i]; re[i] = re[j]; re[j] = t;
             t = im[i]; im[i] = im[j]; im[j] = t;
@@ -128,12 +150,12 @@ static void fft(float *re, float *im, int n)
         while (k <= j) { j -= k; k >>= 1; }
         j += k;
     }
-    for (int half = 1; half < n; half <<= 1) {   
+    for (int half = 1; half < n; half <<= 1) {       /* butterfly */
         int step = n / (half * 2);
         for (int base = 0; base < n; base += half * 2) {
             for (int k = 0; k < half; k++) {
                 float c = tw_cos[k * step];
-                float s = -tw_sin[k * step];    
+                float s = -tw_sin[k * step];
                 int p = base + k, q = p + half;
                 float tr = c * re[q] - s * im[q];
                 float ti = s * re[q] + c * im[q];
@@ -144,17 +166,17 @@ static void fft(float *re, float *im, int n)
     }
 }
 
-
+/* ---------------- Analisis satu sumbu ---------------- */
 typedef struct { float f; float m; } peak_t;
 
-static void process_event(int head, float fs_meas)
+static void analyze_axis(int axis, int head, float fs_meas)
 {
     double sum = 0;
     for (int i = 0; i < SAMPLES; i++) {
-        vReal[i] = (float)ring[(head + i) % SAMPLES] / ACCEL_LSB_PER_G;
+        vReal[i] = (float)ring[axis][(head + i) % SAMPLES] / ACCEL_LSB_PER_G;   /* satuan g, kronologis */
         sum += vReal[i];
     }
-    float mean = (float)(sum / SAMPLES);         
+    float mean = (float)(sum / SAMPLES);             /* buang gravitasi/offset/miring */
 
     int taper_start = (int)((float)SAMPLES * (1.0f - TAPER_FRAC));
     float peak_g = 0.0f;
@@ -171,10 +193,10 @@ static void process_event(int head, float fs_meas)
 
     fft(vReal, vImag, SAMPLES);
 
-    static float mag[SAMPLES / 2];
-    for (int k = 0; k < SAMPLES / 2; k++) {
-        mag[k] = sqrtf(vReal[k] * vReal[k] + vImag[k] * vImag[k]);
+    for (int k = 0; k < SAMPLES / 2; k++) {          /* magnitudo disimpan di tempat (vReal[k]) */
+        vReal[k] = sqrtf(vReal[k] * vReal[k] + vImag[k] * vImag[k]);
     }
+    const float *mag = vReal;
 
     float df = fs_meas / (float)SAMPLES;
     int kmin = (int)ceilf(BAND_MIN_HZ / df);
@@ -189,28 +211,45 @@ static void process_event(int head, float fs_meas)
     for (int k = kmin; k <= kmax; k++) {
         band_sum += mag[k];
         band_n++;
-        if (mag[k] > mag[k - 1] && mag[k] >= mag[k + 1]) {    
+        if (mag[k] > mag[k - 1] && mag[k] >= mag[k + 1]) {
             float a = mag[k - 1], b = mag[k], c = mag[k + 1];
             float den = a - 2.0f * b + c;
-            float delta = (fabsf(den) > 1e-12f) ? 0.5f * (a - c) / den : 0.0f; 
+            float delta = (fabsf(den) > 1e-12f) ? 0.5f * (a - c) / den : 0.0f;   /* interpolasi parabola */
             peak_t p = { ((float)k + delta) * df, b };
-            for (int i = 0; i < N_PEAKS; i++) {                
+            for (int i = 0; i < N_PEAKS; i++) {
                 if (p.m > pk[i].m) { peak_t t = pk[i]; pk[i] = p; p = t; }
             }
         }
     }
     float mean_mag = (band_n > 0) ? (float)(band_sum / band_n) : 1.0f;
 
-    ESP_LOGI(TAG, "========================================");
-    ESP_LOGI(TAG, "fs terukur = %.2f Hz | resolusi bin = %.3f Hz | puncak |a| = %.3f g", fs_meas, df, peak_g);
+    ESP_LOGI(TAG, "Sumbu %s | puncak |a| = %.3f g", AXIS_NAME[axis], peak_g);
     for (int i = 0; i < N_PEAKS; i++) {
         if (pk[i].m > 0.0f) {
-            ESP_LOGI(TAG, "Puncak %d: %.2f Hz  (rasio puncak/rata-rata pita = %.1f)", i + 1, pk[i].f, pk[i].m / mean_mag);
+            ESP_LOGI(TAG, "  Puncak %d: %.2f Hz  (rasio puncak/rata-rata pita = %.1f)", i + 1, pk[i].f, pk[i].m / mean_mag);
+            printf("CSV,%s,%d,%.3f,%.4f,%.1f\n", AXIS_NAME[axis], i + 1, pk[i].f, pk[i].m, pk[i].m / mean_mag);
         }
     }
+}
+
+static void process_event(int head, float fs_meas)
+{
+    ESP_LOGI(TAG, "========================================");
+    ESP_LOGI(TAG, "fs terukur = %.2f Hz | resolusi bin = %.3f Hz | jendela = %.2f s",
+             fs_meas, fs_meas / (float)SAMPLES, (float)SAMPLES / fs_meas);
+    for (int a = 0; a < N_AXES; a++) analyze_axis(a, head, fs_meas);
+#if DUMP_RAW
+    printf("RAW_BEGIN,fs=%.3f,lsb_per_g=%.1f,n=%d\n", fs_meas, ACCEL_LSB_PER_G, SAMPLES);
+    for (int i = 0; i < SAMPLES; i++) {
+        int idx = (head + i) % SAMPLES;
+        printf("RAW,%d,%d,%d,%d\n", i, ring[0][idx], ring[1][idx], ring[2][idx]);
+    }
+    printf("RAW_END\n");
+#endif
     ESP_LOGI(TAG, "========================================");
 }
 
+/* ---------------- Task sampling dan mesin status trigger ---------------- */
 static void sensor_task(void *arg)
 {
     ESP_ERROR_CHECK(i2c_init());
@@ -218,64 +257,80 @@ static void sensor_task(void *arg)
     fft_init();
 
 #if FFT_SELFTEST
-    for (int i = 0; i < SAMPLES; i++) ring[i] = (int16_t)(4000.0f * sinf(2.0f * (float)M_PI * 10.0f * (float)i / (float)FS_HZ));
-    ESP_LOGI(TAG, "SELFTEST: harus muncul puncak sekitar 10.00 Hz");
+    for (int i = 0; i < SAMPLES; i++) {
+        float t = (float)i / (float)FS_HZ;
+        float z = 0.30f * expf(-t / 0.5f) * sinf(2.0f * (float)M_PI * 98.7f * t);   /* vertikal */
+        float y = 0.10f * expf(-t / 1.0f) * sinf(2.0f * (float)M_PI * 6.16f * t);   /* lateral */
+        ring[0][i] = 0;
+        ring[1][i] = (int16_t)(y * ACCEL_LSB_PER_G);
+        ring[2][i] = (int16_t)((1.0f + z) * ACCEL_LSB_PER_G);                       /* + gravitasi */
+    }
+    ESP_LOGI(TAG, "SELFTEST: Z harus ~98.70 Hz, Y harus ~6.16 Hz");
     process_event(0, (float)FS_HZ);
 #endif
 
     const TickType_t period = pdMS_TO_TICKS(1000 / FS_HZ);
     TickType_t last_wake = xTaskGetTickCount();
 
-    int head = 0;                 
-    float baseline = 0.0f;
+    int head = 0;
+    float baseline[N_AXES] = {0};
+    int16_t prev[N_AXES] = {0}, last_good[N_AXES] = {0};
     bool have_base = false;
     int warmup = WARMUP_SAMPLES, holdoff = 0;
-    int post_left = -1;          
-    int16_t last_good = 0;
-    uint32_t n_total = 0, err_count = 0;
+    int post_left = -1;
+    uint32_t n_total = 0, err_count = 0, late_count = 0, dup_count = 0;
     int64_t t0 = esp_timer_get_time();
 
     ESP_LOGI(TAG, "Sistem siap. Menunggu pukulan aktuator...");
 
     for (;;) {
-        vTaskDelayUntil(&last_wake, period);     
+        if (xTaskDelayUntil(&last_wake, period) == pdFALSE) late_count++;   /* tick terlewat */
 
-        int16_t x;
-        if (read_accel(&x)) {
-            last_good = x;
+        int16_t x[N_AXES];
+        if (read_accel(x)) {
+            memcpy(last_good, x, sizeof(x));
         } else {
-            x = last_good;                         
+            memcpy(x, last_good, sizeof(x));
             err_count++;
         }
-        ring[head] = x;
+        if (x[0] == prev[0] && x[1] == prev[1] && x[2] == prev[2]) dup_count++;   /* sampel terulang */
+        memcpy(prev, x, sizeof(x));
+
+        for (int a = 0; a < N_AXES; a++) ring[a][head] = x[a];
         head = (head + 1) % SAMPLES;
         n_total++;
-        if (!have_base) { baseline = (float)x; have_base = true; }
+        if (!have_base) { for (int a = 0; a < N_AXES; a++) baseline[a] = (float)x[a]; have_base = true; }
 
-        if (post_left < 0) {                       
-            float dev = (float)x - baseline;
-            if (warmup == 0 && holdoff == 0 && fabsf(dev) > TRIGGER_COUNTS) {
+        if (post_left < 0) {
+            float devmax = 0.0f;
+            for (int a = 0; a < N_AXES; a++) {
+                float d = fabsf((float)x[a] - baseline[a]);
+                if (d > devmax) devmax = d;
+            }
+            if (warmup == 0 && holdoff == 0 && devmax > TRIGGER_COUNTS) {
                 ESP_LOGW(TAG, "Trigger! Mengumpulkan %d sampel pasca-trigger...", SAMPLES - PRE_SAMPLES - 1);
                 post_left = SAMPLES - PRE_SAMPLES - 1;
             } else {
-                if (fabsf(dev) < TRIGGER_COUNTS) {
-                    baseline += ((warmup > 0) ? 0.05f : 0.005f) * dev;  
+                float alpha = (warmup > 0) ? BASE_ALPHA_WARM : BASE_ALPHA_RUN;
+                for (int a = 0; a < N_AXES; a++) {
+                    float d = (float)x[a] - baseline[a];
+                    if (fabsf(d) < TRIGGER_COUNTS) baseline[a] += alpha * d;
                 }
                 if (warmup > 0) warmup--;
                 if (holdoff > 0) holdoff--;
             }
-        } else if (--post_left == 0) {            
+        } else if (--post_left == 0) {
             int64_t dt_us = esp_timer_get_time() - t0;
             float fs_meas = (dt_us > 0) ? (float)n_total * 1e6f / (float)dt_us : (float)FS_HZ;
-            if (err_count) ESP_LOGW(TAG, "Ada %u kegagalan baca I2C pada periode ini", (unsigned)err_count);
+            ESP_LOGI(TAG, "Diagnostik periode: error I2C=%u, tick terlambat=%u, sampel duplikat=%u (dari %u)",
+                     (unsigned)err_count, (unsigned)late_count, (unsigned)dup_count, (unsigned)n_total);
 
-            process_event(head, fs_meas);          
+            process_event(head, fs_meas);
 
             post_left = -1;
             holdoff = HOLDOFF_SAMPLES;
-            err_count = 0;
-            n_total = 0;
-            last_wake = xTaskGetTickCount();       
+            err_count = late_count = dup_count = n_total = 0;
+            last_wake = xTaskGetTickCount();
             t0 = esp_timer_get_time();
             ESP_LOGI(TAG, "Sistem siap. Menunggu pukulan aktuator...");
         }
